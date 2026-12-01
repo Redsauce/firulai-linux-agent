@@ -10,7 +10,7 @@ set -uo pipefail
 
 # ============ CONFIGURATION ============
 
-AGENT_VERSION="0.4.20"
+AGENT_VERSION="0.4.21"
 AGENT_CATALOG_URL="https://firulai.redsauce.net/api/agents/update-catalog"
 UPDATE_ONLY=0
 GITHUB_AGENT_URL="${RS_AGENT_GITHUB_AGENT_URL:-https://raw.githubusercontent.com/Redsauce/firulai-linux-agent/$AGENT_VERSION/firulaiAgent.sh}"
@@ -1580,6 +1580,7 @@ collect_packages_dpkg() {
     local components_json="" source_packages_json="" first_component=1 first_source=1
     local component_count=0 source_package_count=0
     declare -A seen_source_packages=()
+    local -a source_package_order=()
     declare -A command_evidence=()
     declare -A command_measurements=()
     local evidence_name evidence_version evidence_json measured_json
@@ -1594,15 +1595,16 @@ collect_packages_dpkg() {
         case "$status" in *" installed") ;; *) continue ;; esac
 
         if [ -n "$source_package" ]; then
+            local selected_source_version source_json
+            selected_source_version=$(select_source_package_version "$version" "$source_version" "$upstream_version")
             if [ -z "${seen_source_packages[$source_package]+x}" ]; then
-                local selected_source_version source_json
-                selected_source_version=$(select_source_package_version "$version" "$source_version" "$upstream_version")
-                source_json="{\"name\":\"$(json_escape "$source_package")\",\"version\":\"$(json_escape "$selected_source_version")\"}"
-
-                [ "$first_source" = "1" ] && first_source=0 || source_packages_json+=","
-                source_packages_json+="$source_json"
-                seen_source_packages[$source_package]=1
+                source_package_order+=("$source_package")
+                seen_source_packages[$source_package]="$selected_source_version"
                 source_package_count=$((source_package_count + 1))
+            elif [ "${seen_source_packages[$source_package]}" != "$selected_source_version" ]; then
+                # Multiple installed builds have no single aggregate version.
+                # Each binary below retains its exact source_version.
+                seen_source_packages[$source_package]="unknown"
             fi
 
             # A real binary may have the same name as its source package.
@@ -1629,6 +1631,12 @@ collect_packages_dpkg() {
         components_json+="$component_json"
         component_count=$((component_count + 1))
     done < <(dpkg-query -W -f='${Package}|${Version}|${source:Package}|${source:Version}|${source:Upstream-Version}|${Status}\n' 2>/dev/null)
+
+    for source_package in "${source_package_order[@]}"; do
+        source_json="{\"name\":\"$(json_escape "$source_package")\",\"version\":\"$(json_escape "${seen_source_packages[$source_package]}")\"}"
+        [ "$first_source" = "1" ] && first_source=0 || source_packages_json+=","
+        source_packages_json+="$source_json"
+    done
 
     SYSTEM_COMPONENTS_JSON="$components_json"
     SYSTEM_PACKAGES_JSON="$source_packages_json"
