@@ -1447,9 +1447,9 @@ collect_dpkg_command_evidence() {
     # Optional observation only: no Python installation and no package changes.
     command -v python3 >/dev/null 2>&1 || return 0
     python3 - /var/lib/dpkg 2>/dev/null <<'PY_DPKG_ARTIFACTS'
-import collections, hashlib, json, os, pathlib, re, stat, sys, time
+import base64, collections, hashlib, json, os, pathlib, re, stat, sys, time, zlib
 root = pathlib.Path(sys.argv[1])
-fingerprint_budget = dict(bytes=96 * 1024 * 1024, files=256, deadline=time.monotonic() + 2)
+fingerprint_budget = dict(bytes=96 * 1024 * 1024, files=256, deadline=time.monotonic() + 10)
 
 def file_fingerprint(path):
     """Observe regular-file bytes only; never run the discovered executable."""
@@ -1542,12 +1542,14 @@ for row in records:
     evidence['complete'] = len(files) == len(paths)
     # Preserve command coverage before spending the payload budget on hashes.
     # Omitted fingerprints never remove an already observed command.
+    full_files = [dict(item) for item in files]
     for index, item in enumerate(files):
         if not item['executable']:
             continue
         fingerprint = file_fingerprint(pathlib.Path(item['path']))
         if not fingerprint or not fingerprint['resolved_path'].startswith(prefixes):
             continue
+        full_files[index] = dict(item, **fingerprint)
         files[index] = dict(item, **fingerprint)
         if len(json.dumps(evidence, separators=(',', ':'), ensure_ascii=True).encode()) > 7600:
             files[index] = item
@@ -1557,8 +1559,14 @@ for row in records:
               if key not in ('architecture', 'source_package', 'source_version')}
     legacy['schema'] = 1
     legacy['files'] = [{key: item[key] for key in ('path', 'present', 'executable')} for item in files]
+    full = dict(evidence, files=full_files)
+    full['files'] = [dict(f, sha256=base64.b64encode(bytes.fromhex(f['sha256'])).decode()) if 'sha256' in f else f for f in full['files']]
+    compact = dict(encoding='zlib-base64-sha256-v1', payload=base64.b64encode(zlib.compress(json.dumps(full, separators=(',', ':')).encode(), 9)).decode())
+    if len(compact['payload']) > 7500:
+        compact = evidence
     print('\t'.join((name, version, json.dumps(legacy, separators=(',', ':'), ensure_ascii=True),
-                    json.dumps(evidence, separators=(',', ':'), ensure_ascii=True))))
+                    json.dumps(evidence, separators=(',', ':'), ensure_ascii=True),
+                    json.dumps(compact, separators=(',', ':'), ensure_ascii=True))))
 PY_DPKG_ARTIFACTS
 }
 
@@ -1566,12 +1574,15 @@ collect_packages_dpkg() {
     local components_json="" source_packages_json="" first_component=1 first_source=1
     local component_count=0 source_package_count=0
     declare -A seen_source_packages=()
+    local -a source_package_order=()
     declare -A command_evidence=()
     declare -A command_measurements=()
-    local evidence_name evidence_version evidence_json measured_json
-    while IFS=$'\t' read -r evidence_name evidence_version evidence_json measured_json; do
+    declare -A compact_measurements=()
+    local evidence_name evidence_version evidence_json measured_json compact_json
+    while IFS=$'\t' read -r evidence_name evidence_version evidence_json measured_json compact_json; do
         [ -n "$evidence_json" ] && command_evidence["$evidence_name|$evidence_version"]="$evidence_json"
         [ -n "$measured_json" ] && command_measurements["$evidence_name|$evidence_version"]="$measured_json"
+        [ -n "$compact_json" ] && compact_measurements["$evidence_name|$evidence_version"]="$compact_json"
     done < <(collect_dpkg_command_evidence)
 
     while IFS='|' read -r name version source_package source_version upstream_version status; do
@@ -1580,15 +1591,16 @@ collect_packages_dpkg() {
         case "$status" in *" installed") ;; *) continue ;; esac
 
         if [ -n "$source_package" ]; then
+            local selected_source_version source_json
+            selected_source_version=$(select_source_package_version "$version" "$source_version" "$upstream_version")
             if [ -z "${seen_source_packages[$source_package]+x}" ]; then
-                local selected_source_version source_json
-                selected_source_version=$(select_source_package_version "$version" "$source_version" "$upstream_version")
-                source_json="{\"name\":\"$(json_escape "$source_package")\",\"version\":\"$(json_escape "$selected_source_version")\"}"
-
-                [ "$first_source" = "1" ] && first_source=0 || source_packages_json+=","
-                source_packages_json+="$source_json"
-                seen_source_packages[$source_package]=1
+                source_package_order+=("$source_package")
+                seen_source_packages[$source_package]="$selected_source_version"
                 source_package_count=$((source_package_count + 1))
+            elif [ "${seen_source_packages[$source_package]}" != "$selected_source_version" ]; then
+                # Multiple installed builds have no single aggregate version.
+                # Each binary below retains its exact source_version.
+                seen_source_packages[$source_package]="unknown"
             fi
 
             # A real binary may have the same name as its source package.
@@ -1609,12 +1621,20 @@ collect_packages_dpkg() {
         [ -n "$observed_commands" ] && component_json+=",\"inventory_evidence\":$observed_commands"
         local measured_commands="${command_measurements["$name|$version"]-}"
         [ -n "$measured_commands" ] && component_json+=",\"installed_file_evidence\":$measured_commands"
+        local compact_commands="${compact_measurements["$name|$version"]-}"
+        [ -n "$compact_commands" ] && component_json+=",\"compact_file_evidence\":$compact_commands"
         component_json+="}"
 
         [ "$first_component" = "1" ] && first_component=0 || components_json+=","
         components_json+="$component_json"
         component_count=$((component_count + 1))
     done < <(dpkg-query -W -f='${Package}|${Version}|${source:Package}|${source:Version}|${source:Upstream-Version}|${Status}\n' 2>/dev/null)
+
+    for source_package in "${source_package_order[@]}"; do
+        source_json="{\"name\":\"$(json_escape "$source_package")\",\"version\":\"$(json_escape "${seen_source_packages[$source_package]}")\"}"
+        [ "$first_source" = "1" ] && first_source=0 || source_packages_json+=","
+        source_packages_json+="$source_json"
+    done
 
     SYSTEM_COMPONENTS_JSON="$components_json"
     SYSTEM_PACKAGES_JSON="$source_packages_json"
@@ -1639,14 +1659,107 @@ collect_packages_rpm() {
     SYSTEM_PACKAGES_COUNT=0
 }
 
+collect_pacman_command_evidence() {
+    command -v python3 >/dev/null 2>&1 || return 0
+    python3 - /var/lib/pacman/local 2>/dev/null <<'PY_PACMAN_ARTIFACTS'
+import base64, collections, hashlib, json, os, pathlib, re, stat, sys, time, zlib
+root = pathlib.Path(sys.argv[1])
+fingerprint_budget = dict(bytes=96 * 1024 * 1024, files=256, deadline=time.monotonic() + 10)
+
+def file_fingerprint(path):
+    """Observe regular-file bytes only; never run the discovered executable."""
+    if fingerprint_budget['files'] <= 0 or time.monotonic() >= fingerprint_budget['deadline']:
+        return None
+    descriptor = None
+    try:
+        flags = os.O_RDONLY | getattr(os, 'O_BINARY', 0) | getattr(os, 'O_CLOEXEC', 0) | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
+        if path.is_symlink():
+            return None
+        descriptor = os.open(str(path), flags)
+        before = os.fstat(descriptor)
+        if not stat.S_ISREG(before.st_mode) or before.st_size > min(8 * 1024 * 1024, fingerprint_budget['bytes']):
+            return None
+        fingerprint_budget['files'] -= 1
+        digest, length = hashlib.sha256(), 0
+        with os.fdopen(descriptor, 'rb') as stream:
+            descriptor = None
+            while True:
+                if time.monotonic() >= fingerprint_budget['deadline']:
+                    return None
+                chunk = stream.read(min(65536, before.st_size - length + 1))
+                if not chunk:
+                    break
+                length += len(chunk)
+                fingerprint_budget['bytes'] -= len(chunk)
+                if length > before.st_size or fingerprint_budget['bytes'] < 0:
+                    return None
+                digest.update(chunk)
+            after = os.fstat(stream.fileno())
+            current = path.stat()
+            identity = lambda value: (value.st_dev, value.st_ino, value.st_size, value.st_mtime_ns, value.st_ctime_ns)
+            if identity(before) != identity(after) or identity(after) != identity(current) or length != before.st_size:
+                return None
+            return dict(sha256=digest.hexdigest(), size_bytes=length, mtime_ns=after.st_mtime_ns,
+                        resolved_path=str(path.resolve(strict=True)))
+    except (OSError, ValueError):
+        return None
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
+
+def fields(text):
+    result, key = {}, None
+    for line in text.splitlines():
+        if line.startswith('%') and line.endswith('%'):
+            key=line.strip('%'); result[key]=[]
+        elif key and line: result[key].append(line)
+    return result
+prefixes=('/bin/', '/sbin/', '/usr/bin/', '/usr/sbin/', '/usr/libexec/')
+for folder in sorted(root.iterdir()):
+    try:
+        desc=(folder/'desc').read_text(); listing=(folder/'files').read_text(); meta=fields(desc)
+        name,version,arch=(meta[k][0] for k in ('NAME','VERSION','ARCH'))
+        if not re.fullmatch(r'[a-z0-9][a-z0-9+_.-]*',name): continue
+        observed=time.time()
+        paths=sorted(set('/'+v for v in fields(listing).get('FILES',[]) if ('/'+v).startswith(prefixes) and not v.endswith('/')))
+        files=[]
+        for value in paths[:128]:
+            path=pathlib.Path(value); present=path.is_file()
+            executable=present and not path.is_symlink() and os.access(path,os.X_OK)
+            item=dict(path=value,present=present,executable=executable)
+            if executable: item.update(file_fingerprint(path) or {})
+            files.append(item)
+        if desc!=(folder/'desc').read_text() or listing!=(folder/'files').read_text(): continue
+        proof=dict(schema=2,source='pacman_owned_commands',package=name,version=version,
+            architecture=arch,source_package=meta.get('BASE',[name])[0],source_version=version,
+            observed_at=observed,coverage='package_owned_commands',complete=len(paths)<=128,files=files)
+        proof['files']=[dict(f,sha256=base64.b64encode(bytes.fromhex(f['sha256'])).decode()) if 'sha256' in f else f for f in proof['files']]
+        compact=dict(encoding='zlib-base64-sha256-v1',payload=base64.b64encode(zlib.compress(json.dumps(proof,separators=(',',':')).encode(),9)).decode())
+        if len(compact['payload'])>7500: continue
+        print('\t'.join((name,version,proof['source_package'],json.dumps(compact,separators=(',',':')))))
+    except (OSError,ValueError,KeyError,IndexError): continue
+PY_PACMAN_ARTIFACTS
+}
+
 collect_packages_pacman() {
     local components_json="" first=1 component_count=0
 
+    declare -A pacman_proofs=() pacman_sources=()
+    local pn pv ps pp
+    while IFS=$'\t' read -r pn pv ps pp; do
+        pacman_proofs["$pn|$pv"]="$pp"
+        pacman_sources["$pn|$pv"]="$ps"
+    done < <(collect_pacman_command_evidence)
     while IFS=' ' read -r name version _rest; do
         [ -z "$name" ] && continue
 
         [ "$first" = "1" ] && first=0 || components_json+=","
-        components_json+="{\"name\":\"$(json_escape "$name")\",\"version\":\"$(json_escape "$version")\",\"manager\":\"pacman\"}"
+        local item="{\"name\":\"$(json_escape "$name")\",\"version\":\"$(json_escape "$version")\",\"manager\":\"pacman\""
+        local proof="${pacman_proofs["$name|$version"]-}"
+        if [ -n "$proof" ]; then
+            item+=",\"source_package\":\"$(json_escape "${pacman_sources["$name|$version"]}")\",\"source_version\":\"$(json_escape "$version")\",\"compact_file_evidence\":$proof"
+        fi
+        components_json+="$item}"
         component_count=$((component_count + 1))
     done < <(pacman -Q 2>/dev/null)
 

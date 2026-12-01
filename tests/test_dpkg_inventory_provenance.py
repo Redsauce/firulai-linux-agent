@@ -54,6 +54,14 @@ config|9.0-1|config|9.0-1|9.0|deinstall ok config-files''')
         self.assertEqual(inventory['components'], [{'name': 'orphan', 'version': '1.0-2', 'manager': 'dpkg'}])
         self.assertEqual(inventory['packages'], [])
 
+    def test_multiple_installed_builds_do_not_choose_first_or_latest(self):
+        rows = ['old-image|1.0-1|shared-source|1.0-1|1.0|install ok installed',
+                'new-image|2.0-1|shared-source|2.0-1|2.0|install ok installed']
+        for ordered in (rows, list(reversed(rows))):
+            inventory = self.collect('\n'.join(ordered), evidence_lines='')
+            self.assertEqual(inventory['packages'], [{'name':'shared-source','version':'unknown'}])
+            self.assertEqual({r['source_version'] for r in inventory['components']}, {'1.0-1','2.0-1'})
+
     def test_measurements_are_added_without_replacing_the_legacy_observation(self):
         legacy=dict(schema=1,source='dpkg_owned_commands',package='unseen',version='1-2',
                     observed_at=1,coverage='package_owned_commands',complete=True,files=[])

@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class CommandEvidenceTests(unittest.TestCase):
-    def collect(self, paths, present=(), versions=None, source_field=None, fingerprint=None, legacy=False):
+    def collect(self, paths, present=(), versions=None, source_field=None, fingerprint=None, legacy=False, compact=False):
         source = (ROOT/'firulaiAgent.sh').read_text(encoding='utf-8')
         code = source.split("<<'PY_DPKG_ARTIFACTS'\n",1)[1].split('\nPY_DPKG_ARTIFACTS',1)[0]
         versions = versions or [('unseen-utils','1.5-2','amd64')]
@@ -37,7 +37,17 @@ class CommandEvidenceTests(unittest.TestCase):
                     exec(compile(prelude,'actual_agent_observer','exec'),namespace)
                     namespace['file_fingerprint']=fingerprint
                     exec(compile("try:\n    status ="+body,'actual_agent_collector','exec'),namespace)
-        return [json.loads(line.split('\t',3)[2 if legacy else 3]) for line in output.getvalue().splitlines()]
+        return [json.loads(line.split('\t')[4 if compact else 2 if legacy else 3]) for line in output.getvalue().splitlines()]
+
+    def test_compact_transport_retains_all_measured_hashes(self):
+        import base64, hashlib, zlib
+        paths=['/usr/bin/tool'+str(n) for n in range(106)]
+        fingerprint=lambda p:dict(sha256=hashlib.sha256(str(p).encode()).hexdigest(),size_bytes=12345,
+                                  mtime_ns=123456789,resolved_path=str(p).replace('\\','/'))
+        wire=self.collect(paths,present=paths,fingerprint=fingerprint,compact=True)[0]
+        self.assertLessEqual(len(json.dumps(wire)),7600)
+        decoded=json.loads(zlib.decompress(base64.b64decode(wire['payload'])))
+        self.assertEqual(sum('sha256' in f for f in decoded['files']),106)
 
     def test_observed_command_is_owned_and_bound_to_the_native_build(self):
         result = self.collect(['/usr/bin/unseen-command','/usr/share/doc/readme'],present=['/usr/bin/unseen-command'])
